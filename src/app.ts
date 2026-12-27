@@ -1,9 +1,12 @@
 import Fastify from "fastify";
 import type pg from "pg";
 import { errorHandler, HttpError, requireAdmin, requireCaller, requireInternal } from "./http/auth.js";
-import { normalizePhone, type SmsProvider } from "./sms/provider.js";
+import { normalizePhone, OutboxWhatsAppProvider, type SmsProvider, type WhatsAppProvider } from "./sms/provider.js";
+import { internalCall } from "./http/internal-client.js";
 
-export function buildApp(db: pg.Pool, sms: SmsProvider) {
+const IDENTITY = process.env.IDENTITY_SERVICE_URL ?? "http://identity-service:4000";
+
+export function buildApp(db: pg.Pool, sms: SmsProvider, wa: WhatsAppProvider = new OutboxWhatsAppProvider()) {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
   app.setErrorHandler(errorHandler);
   app.get("/healthz", async () => ({ ok: true }));
@@ -20,7 +23,14 @@ export function buildApp(db: pg.Pool, sms: SmsProvider) {
         "INSERT INTO sms_outbox (phone, template, body, provider, status) VALUES ($1,$2,$3,$4,$5) RETURNING id",
         [phone, req.body.template, req.body.body, sms.name, r.status],
       );
-      return { id: rows[0].id, status: r.status };
+      // the same words on WhatsApp for phones that asked for it
+      let whatsapp: string | null = null;
+      if ((await db.query("SELECT 1 FROM whatsapp_optins WHERE phone = $1", [phone])).rows[0]) {
+        const w = await wa.send(phone, req.body.body).catch(() => ({ status: "failed" as const }));
+        await db.query("INSERT INTO sms_outbox (phone, template, body, provider, status, channel) VALUES ($1,$2,$3,$4,$5,'whatsapp')", [phone, req.body.template, req.body.body, wa.name, w.status]);
+        whatsapp = w.status;
+      }
+      return { id: rows[0].id, status: r.status, whatsapp };
     },
   );
 
@@ -54,6 +64,35 @@ export function buildApp(db: pg.Pool, sms: SmsProvider) {
     return { ok: true };
   });
 
+  // ---- WhatsApp opt-in
+  const setOptIn = (phone: string, on: boolean) =>
+    on ? db.query("INSERT INTO whatsapp_optins (phone) VALUES ($1) ON CONFLICT DO NOTHING", [phone]) : db.query("DELETE FROM whatsapp_optins WHERE phone = $1", [phone]);
+  const isOptedIn = async (phone: string) => !!(await db.query("SELECT 1 FROM whatsapp_optins WHERE phone = $1", [phone])).rows[0];
+  const myPhone = async (id: string) => {
+    const r = await internalCall<{ users: { id: string; phone: string }[] }>(IDENTITY, "/internal/users/batch", { body: { ids: [id] } });
+    const phone = normalizePhone(r.users[0]?.phone ?? "");
+    if (!phone) throw new HttpError(404, "no_phone");
+    return phone;
+  };
+  app.get("/whatsapp", async (req) => {
+    const c = requireCaller(req);
+    return { on: await isOptedIn(await myPhone(c.id)) };
+  });
+  app.put<{ Body: { on: boolean } }>("/whatsapp", { schema: { body: { type: "object", required: ["on"], properties: { on: { type: "boolean" } } } } }, async (req) => {
+    const c = requireCaller(req);
+    const phone = await myPhone(c.id);
+    await setOptIn(phone, req.body.on);
+    return { on: req.body.on };
+  });
+  // family members without an account opt in through case-service (their SMS link proves the phone)
+  app.post<{ Body: { phone: string; on?: boolean } }>("/internal/whatsapp", { schema: { body: { type: "object", required: ["phone"], properties: { phone: { type: "string" }, on: { type: "boolean" } } } } }, async (req) => {
+    requireInternal(req);
+    const phone = normalizePhone(req.body.phone);
+    if (!phone) throw new HttpError(400, "invalid_phone");
+    if (req.body.on !== undefined) await setOptIn(phone, req.body.on);
+    return { on: await isOptedIn(phone) };
+  });
+
   app.get<{ Querystring: { phone?: string } }>("/admin/sms", async (req) => {
     requireAdmin(req);
     const phone = req.query.phone ? normalizePhone(req.query.phone) : null;
@@ -69,7 +108,7 @@ export function buildApp(db: pg.Pool, sms: SmsProvider) {
     if (sms.name !== "outbox" || process.env.DEV_SMS_INBOX !== "true") throw new HttpError(404, "not_found");
     const phone = normalizePhone(req.query.phone ?? "");
     if (!phone) throw new HttpError(400, "invalid_phone");
-    const { rows } = await db.query("SELECT id, template, body, created_at FROM sms_outbox WHERE phone = $1 ORDER BY created_at DESC LIMIT 50", [phone]);
+    const { rows } = await db.query("SELECT id, template, body, channel, created_at FROM sms_outbox WHERE phone = $1 ORDER BY created_at DESC LIMIT 50", [phone]);
     return { items: rows };
   });
 
